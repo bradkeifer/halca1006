@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "initialization": "module",
+  "canvases": [{
+    "id": "halca1006-flow-chart",
+    "displayName": "HAL CA1006 Protocol Flow",
+    "description": "Displays the HAL CA1006 connection and command/response flow.",
+    "actions": []
+  }]
+}

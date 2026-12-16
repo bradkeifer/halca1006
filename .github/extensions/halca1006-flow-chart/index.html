@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HAL CA1006 Protocol Flow</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0d1117;
+      --panel: #161b22;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #9da7b3;
+      --blue: #58a6ff;
+      --green: #3fb950;
+      --amber: #d29922;
+      --red: #f85149;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font: 14px/1.45 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    main { max-width: 1100px; margin: 0 auto; padding: 28px 24px 40px; }
+    h1 { margin: 0 0 4px; font-size: 22px; }
+    .subtitle { color: var(--muted); margin: 0 0 24px; }
+    .legend { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 18px; }
+    .legend span { border: 1px solid var(--border); border-radius: 999px; padding: 4px 9px; color: var(--muted); }
+    .legend i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
+    .flow { display: grid; grid-template-columns: 1fr 44px 1fr 44px 1fr; align-items: center; }
+    .lane { display: grid; gap: 14px; align-self: stretch; }
+    .lane-title {
+      min-height: 26px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: .08em;
+      font-size: 12px;
+      text-align: center;
+    }
+    .node {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--panel);
+      padding: 12px 14px;
+      min-height: 74px;
+      box-shadow: 0 6px 18px rgba(0,0,0,.16);
+    }
+    .node strong { display: block; margin-bottom: 4px; }
+    .node code { color: var(--blue); font-size: 12px; }
+    .node.success { border-color: rgba(63,185,80,.55); }
+    .node.error { border-color: rgba(248,81,73,.55); }
+    .decision {
+      min-height: 64px;
+      display: grid;
+      place-items: center;
+      border: 1px solid var(--amber);
+      border-radius: 10px;
+      background: rgba(210,153,34,.09);
+      text-align: center;
+      padding: 10px;
+    }
+    .arrow { color: var(--muted); text-align: center; font-size: 22px; }
+    .arrow::after { content: "→"; }
+    .loop {
+      margin-top: 20px;
+      border: 1px dashed var(--border);
+      border-radius: 12px;
+      padding: 14px;
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 12px;
+    }
+    .loop .node { min-height: 62px; }
+    .loop h2 { grid-column: 1 / -1; margin: 0; font-size: 15px; }
+    @media (max-width: 760px) {
+      .flow { grid-template-columns: 1fr; }
+      .flow > .arrow { min-height: 36px; display: grid; place-items: center; }
+      .flow > .arrow::after { content: "↓"; }
+      .loop { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>HAL CA1006 Protocol Flow</h1>
+    <p class="subtitle">Async connection, serialized commands, and error handling</p>
+    <div class="legend" aria-label="Legend">
+      <span><i style="background:var(--blue)"></i>Application</span>
+      <span><i style="background:var(--green)"></i>Success</span>
+      <span><i style="background:var(--amber)"></i>Decision</span>
+      <span><i style="background:var(--red)"></i>Error/reconnect</span>
+    </div>
+
+    <section class="flow" aria-label="HAL protocol flow chart">
+      <div class="lane">
+        <div class="lane-title">1. Caller</div>
+        <div class="node">
+          <strong>Create the async client</strong>
+          <code>HALProtocol(host, port)</code>
+        </div>
+        <div class="node">
+          <strong>Enter its lifetime</strong>
+          <code>async with HALProtocol(...)</code>
+        </div>
+      </div>
+      <div class="arrow" aria-hidden="true"></div>
+      <div class="lane">
+        <div class="lane-title">2. Async client</div>
+        <div class="decision"><strong>await connect()</strong></div>
+        <div class="node success">
+          <strong>Open async streams</strong>
+          <code>asyncio.open_connection()</code>
+        </div>
+      </div>
+      <div class="arrow" aria-hidden="true"></div>
+      <div class="lane">
+        <div class="lane-title">3. HAL CA1006</div>
+        <div class="node">
+          <strong>Initialize protocol</strong>
+          Flush input → send <code>E0</code> → query <code>VE</code>
+        </div>
+        <div class="node">
+          <strong>Return version</strong>
+          StreamReader collects the response
+        </div>
+      </div>
+    </section>
+
+    <section class="loop" aria-label="Command exchange loop">
+      <h2>Command/response exchange (<code>_txrx</code>)</h2>
+      <div class="node"><strong>Acquire asyncio.Lock</strong><code>serialize shared-stream requests</code></div>
+      <div class="node"><strong>Write asynchronously</strong><code>await drain() · minimum 100 ms spacing</code></div>
+      <div class="node"><strong>Await response data</strong><code>StreamReader · quiet-interval timeout</code></div>
+      <div class="node"><strong>Parse and update state</strong><code>return result to awaiting caller</code></div>
+    </section>
+
+    <section class="loop" aria-label="Failure and cancellation behavior">
+      <h2>Failure and cancellation</h2>
+      <div class="decision"><strong>Transport error or task cancelled?</strong></div>
+      <div class="node error"><strong>Close and clear streams</strong><code>avoid stale replies on next command</code></div>
+      <div class="node error"><strong>Propagate the failure</strong><code>ConnectionError / OSError / cancellation</code></div>
+      <div class="node"><strong>Reconnect explicitly</strong><code>await connect() · no automatic retry</code></div>
+    </section>
+  </main>
+</body>
+</html>
