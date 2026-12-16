@@ -569,6 +569,26 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
         )
         return False
 
+    async def _verify_zone_state(self, zone, state, expected):
+        """Verify a command using the zone's reported state."""
+        if await self.get_zone_info(zone):
+            reported = state[int(zone)].strip()
+            matches = reported == expected
+            if reported.isdigit() and expected.isdigit():
+                matches = int(reported) == int(expected)
+            if matches:
+                self._easy_log(
+                    HAL_LOG_DEBUG,
+                    f"Command state verified for zone {zone}: {expected}.",
+                )
+                return True
+        self._easy_log(
+            HAL_LOG_ERROR,
+            f"Unable to verify zone {zone} state; expected {expected}, "
+            f"reported {state[int(zone)]}.",
+        )
+        return False
+
     async def set_power(self, zone, power):
         """Switch power on/off to a zone
         :param zone: The zone to be controlled [1-6]
@@ -593,6 +613,8 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
         if self._find_signature(rcv_msg, HAL_SUCCESS_MSG[SET_NODE_POWER]) != -1:
             self._power[int(zone)] = power
             self._easy_log(HAL_LOG_DEBUG, f"set_power():{self._name}: Success!.")
+            return True
+        if await self._verify_zone_state(zone, self._power, power):
             return True
         self._easy_log(HAL_LOG_ERROR, f"set_power():{self._name}: Failure :-(.")
         return False
@@ -623,6 +645,8 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
             self._volume[int(zone)] = volume
             self._easy_log(HAL_LOG_DEBUG, f"set_volume():{self._name}: Success!.")
             return True
+        if await self._verify_zone_state(zone, self._volume, volume):
+            return True
         self._easy_log(HAL_LOG_ERROR, f"set_volume():{self._name}: Failure :-(.")
         return False
 
@@ -649,6 +673,8 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
         if self._find_signature(rcv_msg, HAL_SUCCESS_MSG[SET_NODE_SOURCE]) != -1:
             self._source[int(zone)] = source
             self._easy_log(HAL_LOG_DEBUG, f"set_source():{self._name}: Success!.")
+            return True
+        if await self._verify_zone_state(zone, self._source, source):
             return True
         self._easy_log(HAL_LOG_ERROR, f"set_source():{self._name}: Failure :-(.")
         return False
@@ -707,6 +733,8 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
         if self._find_signature(rcv_msg, HAL_SUCCESS_MSG[SET_NODE_MUTE]) != -1:
             self._mute[int(zone)] = mute_str
             self._easy_log(HAL_LOG_DEBUG, f"set_mute():{self._name}: Success!.")
+            return True
+        if await self._verify_zone_state(zone, self._mute, mute_str):
             return True
         self._easy_log(HAL_LOG_ERROR, f"set_mute():{self._name}: Failure :-(.")
         return False

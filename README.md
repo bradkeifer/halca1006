@@ -50,3 +50,5 @@ getters such as `get_power()` and `get_volume()` are synchronous. Use
 `await connect()` and `await disconnect()` explicitly.
 `connect()` returns `False` if the TCP connection cannot be established.
 Transport errors during commands are raised and are not automatically retried.
+When a setter receives an unrecognized acknowledgment, it confirms the requested
+value with a zone-status query; a prompt by itself is not treated as success.
