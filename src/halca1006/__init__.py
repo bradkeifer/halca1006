@@ -1,9 +1,8 @@
 """HAL CA1006 Communications module"""
 
 __title__ = 'HAL CA1006 Communications'
-__version__ = '0.0.7'
-__build__ = 0x000100
+__version__ = '1.0.0'
 __author__ = 'Brad Keifer'
 __all__ = ["HALProtocol"]
 
-from halca1006.hal import (HALProtocol)
+from halca1006.hal import HALProtocol

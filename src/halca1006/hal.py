@@ -52,12 +52,10 @@
 
 
 import argparse
-import errno
+import asyncio
 import logging
-import select
 import socket
 import sys
-from threading import Lock
 import time
 
 
@@ -147,8 +145,6 @@ HAL_ZONES = 6
 HAL_SOURCES = 8
 HAL_NODES = 64
 HAL_UNKNOWN = "UNKNOWN"
-MAX_MSG_ERRORS = 10  # Maximum errors tolerated before exiting
-MAX_RECONNECTS = 5  # Maximum number of reconnect attempts after broken pipe
 PING_PERIOD = 60  # Seconds between pings of the HAL
 
 # Log levels
@@ -174,11 +170,11 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
 
     General usage flow:
 
-    * Use connect() to connect to a HAL CA1006 unit
+    * Use await connect() to connect to a HAL CA1006 unit
     * Use enable_logger() to enable logging
     * Use disable_logger() to disable logging
     * ADD STUFF IN HERE
-    * Use disconnect() to disconnect from the HAL CA1006 unit
+    * Use await disconnect() to disconnect from the HAL CA1006 unit
     """
 
     def __init__(self, host, port, name="", keepalive=PING_PERIOD):
@@ -188,16 +184,17 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
         self._port = int(port)
         self._name = name
         self._keepalive = keepalive
-        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._msg_errors = 0
+        self._reader: asyncio.StreamReader | None = None
+        self._writer: asyncio.StreamWriter | None = None
         self._logger = None
-        self._last_tx_t = time.time()
+        self._last_tx_t = time.monotonic()
         self._power = {}
         self._source = {}
         self._volume = {}
         self._mute = {}
         self._node_status = {}
-        self._lock = Lock()
+        self._lock = asyncio.Lock()
+        self._connect_lock = asyncio.Lock()
         self._select_interval = HAL_SELECT_INTERVAL
         self._version = HAL_UNKNOWN
         self._intercom_enabled = False
@@ -209,64 +206,38 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
         for i in range(HAL_NODES):
             self._node_status[i] = HAL_UNKNOWN
 
-    def _txrx(self, send_msg):
+    async def __aenter__(self):
+        if not await self.connect():
+            raise ConnectionError(
+                f"Unable to connect to HAL CA1006 at {self._host}:{self._port}"
+            )
+        return self
+
+    async def __aexit__(self, _exc_type, _exc_value, _traceback):
+        del _exc_type, _exc_value, _traceback
+        await self.disconnect()
+
+    async def _txrx(self, send_msg):
         self._easy_log(HAL_LOG_DEBUG, f"_txrx: Obtaining lock for {self._lock}")
-        with self._lock:
+        async with self._lock:
             self._easy_log(HAL_LOG_DEBUG, f"_txrx: Lock obtained for {self._lock}")
-            self._sock_send(send_msg)
-            rcv_msg = self._read_input_buffer()
+            try:
+                await self._sock_send(send_msg)
+                rcv_msg = await self._read_input_buffer()
+            except asyncio.CancelledError:
+                await self._close_connection()
+                raise
+            except (ConnectionError, OSError):
+                await self._close_connection()
+                raise
 
         self._easy_log(HAL_LOG_DEBUG, f"_txrx: Lock released for {self._lock}")
         return rcv_msg
 
-    def _sock_recv(self, bufsize):
-        for i in range(MAX_RECONNECTS):
-            try:
-                rlist, [], xlist = select.select(
-                    [self._sock], [], [self._sock], self._select_interval
-                )
-                if self._sock in xlist:
-                    self._easy_log(
-                        HAL_LOG_ERROR,
-                        f"_sock_recv():{self._name}:Unexpected socket select error"
-                        f" with HAL CA1006 socket {self._sock}.",
-                    )
-                    self._sock.close()
-                    self._reconnect()
-                    return b""
-
-                if self._sock in rlist:
-                    return self._sock.recv(bufsize)
-
-                # Timed out - node must be dead. Time to exit
-                self._easy_log(
-                    HAL_LOG_ERROR,
-                    f"_sock_recv():{self._name}:Timed out waiting on read from "
-                    f"HAL CA1006 socket {self._sock}.",
-                )
-                self._sock.close()
-                self._reconnect()
-                return b""
-            except ConnectionError as err:
-                self._easy_log(
-                    HAL_LOG_ERROR,
-                    f"Connection Error ({err}) on recv. " f"Reconnect attempt {i+1}.",
-                )
-                self._reconnect()
-                return b""
-            except:
-                self._easy_log(HAL_LOG_ERROR, "Unexpected Error on recv.")
-                raise
-
-        self._easy_log(
-            HAL_LOG_ERROR,
-            f"_sock_recv():{self._name} exceeded MAX_RECONNECTS ({MAX_RECONNECTS})",
-        )
-        self._sock.close()
-        self._reconnect()
-        return b""
-
-    def _sock_send(self, buf):
+    async def _sock_send(self, buf):
+        writer = self._writer
+        if writer is None or writer.is_closing():
+            raise ConnectionError("Not connected to the HAL CA1006 amplifier")
         if not buf.endswith(HAL_EOL):
             self._easy_log(
                 HAL_LOG_WARNING,
@@ -275,57 +246,21 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
                 f"It will be added.",
             )
             buf += HAL_EOL
-        for i in range(MAX_RECONNECTS):
-            now = time.time()
-            inter_tx_time = now - self._last_tx_t
-            self._easy_log(
-                HAL_LOG_DEBUG,
-                f"_sock_send():{self._name}: _last_tx_t = {self._last_tx_t}, "
-                f"now = {now}, inter_tx_time = {inter_tx_time}.",
-            )
-            if inter_tx_time < HAL_MSG_INTERVAL:
-                self._easy_log(
-                    HAL_LOG_DEBUG, f"Short inter-transmission time ({inter_tx_time} s)."
-                )
-                self._easy_log(
-                    HAL_LOG_DEBUG, f"Sleeping for {HAL_MSG_INTERVAL - inter_tx_time} s."
-                )
-                time.sleep(HAL_MSG_INTERVAL - inter_tx_time)
-
-            self._easy_log(HAL_LOG_DEBUG, f"_sock_send():{self._name}: Sending {buf}")
-            self._last_tx_t = time.time()
-            try:
-                return self._sock.sendall(buf)
-            except ConnectionError as err:
-                self._easy_log(
-                    HAL_LOG_ERROR,
-                    f"Connection Error ({err}) on send. " f"Reconnect attempt {i+1}.",
-                )
-                self._reconnect()
-                return 0
-            except:
-                self._easy_log(HAL_LOG_ERROR, "Unexpected Error on send.")
-                raise
-
+        now = time.monotonic()
+        inter_tx_time = now - self._last_tx_t
         self._easy_log(
-            HAL_LOG_ERROR,
-            f"_sock_send():{self._name} exceeded MAX_RECONNECTS ({MAX_RECONNECTS})",
+            HAL_LOG_DEBUG,
+            f"_sock_send():{self._name}: inter_tx_time = {inter_tx_time}.",
         )
-        self._sock.close()
-        self._reconnect()
-        return 0
+        if inter_tx_time < HAL_MSG_INTERVAL:
+            await asyncio.sleep(HAL_MSG_INTERVAL - inter_tx_time)
 
-    def _reconnect(self):
-        if self._sock is None:
-            return HAL_ERR_NO_CONN
+        self._easy_log(HAL_LOG_DEBUG, f"_sock_send():{self._name}: Sending {buf}")
+        writer.write(buf)
+        await writer.drain()
+        self._last_tx_t = time.monotonic()
 
-        self.disconnect()
-        c = self._sock.connect((self._host, self._port))
-        self._flush_input_buffer()
-        #         self._get_all_info()
-        return c
-
-    def _set_echo(self, echo):
+    async def _set_echo(self, echo):
         """Set echo property of HAL device
         :param echo: 0 = off, 1 = on
         """
@@ -339,57 +274,45 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
             send_msg = ECHO_ON
         send_msg += HAL_EOL
 
-        self._sock_send(send_msg)
+        rcv_msg = await self._txrx(send_msg)
 
-        rcv_msg = self._read_input_buffer()
         self._easy_log(HAL_LOG_DEBUG, f"set_echo():{self._name}: Bytes read: {rcv_msg}")
         return True
 
-    def _get_all_info(self):
+    async def _get_all_info(self):
         """Obtain all info about HAL CA1006 system"""
-        if not self.is_connected():
-            self.connect()
-        self._get_version()
-        for i in range(1, HAL_ZONES + 1):
-            self.get_zone_info(str(i))
-        for i in range(HAL_NODES):
-            self._get_node_status(str(i))
-
-    def _flush_input_buffer(self):
-        """Flush any and all data in the input buffer"""
-        self._read_input_buffer()
-
-    def _read_input_buffer(self):
-        """Read and return the input buffer"""
-
-        all_input_read = False
-        reply_msg = b""
-        while not all_input_read:
-            ready_to_read, [], in_error = select.select(
-                [self._sock], [], [self._sock], self._select_interval
+        if not self.is_connected() and not await self.connect():
+            raise ConnectionError(
+                f"Unable to connect to HAL CA1006 at {self._host}:{self._port}"
             )
-            if len(in_error) != 0:
-                self._easy_log(
-                    HAL_LOG_ERROR,
-                    "_read_input_buffer():{self._name}: Unexpected socket select error.",
-                )
-                self._sock.close()
-                self._reconnect()
+        await self._get_version()
+        for i in range(1, HAL_ZONES + 1):
+            await self.get_zone_info(str(i))
+        for i in range(HAL_NODES):
+            await self._get_node_status(str(i))
 
-            elif len(ready_to_read) > 0:
-                reply_msg += self._sock_recv(1024)
-                self._easy_log(HAL_LOG_DEBUG, f"Read data:{self._name}: {reply_msg}")
-                self._easy_log(HAL_LOG_DEBUG, "Data length = %d bytes ", len(reply_msg))
-                if not reply_msg:
-                    self._easy_log(
-                        HAL_LOG_ERROR,
-                        "_read_input_buffer(): Error reading data after socket connect.",
-                    )
-                    self._sock.close()
-                    self._reconnect()
-            else:
-                # No more input data to be flushed
-                all_input_read = True
+    async def _flush_input_buffer(self):
+        """Flush any and all data in the input buffer"""
+        await self._read_input_buffer()
+
+    async def _read_input_buffer(self):
+        """Read and return the input buffer"""
+        reader = self._reader
+        if reader is None:
+            raise ConnectionError("Not connected to the HAL CA1006 amplifier")
+        reply_msg = b""
+        while True:
+            try:
+                data = await asyncio.wait_for(
+                    reader.read(1024), timeout=self._select_interval
+                )
+            except TimeoutError:
+                break
+            if not data:
+                raise ConnectionError("HAL CA1006 closed the connection")
+            reply_msg += data
+            self._easy_log(HAL_LOG_DEBUG, f"Read data:{self._name}: {reply_msg}")
+            self._easy_log(HAL_LOG_DEBUG, "Data length = %d bytes ", len(reply_msg))
 
         return reply_msg
 
@@ -397,13 +320,6 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
         if self._logger is not None:
             level_std = LOGGING_LEVEL[level]
             self._logger.log(level_std, fmt, *args)
-
-    def _msg_error_handler(self):
-        """Generic handler when messages received from HAL are in error."""
-        self._msg_errors += 1
-        if self._msg_errors >= MAX_MSG_ERRORS:
-            self._sock.close()
-            self._reconnect()
 
     def _find_signature(self, data_stream, msg_signature):
         """Takes the stream of bytes received and looks for a
@@ -437,99 +353,94 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
         """Disables the logger"""
         self._logger = None
 
-    def connect(self):
+    async def connect(self):
         """Connect to a HAL CA1006 multi-zone amplifier"""
 
-        self._msg_errors = 0
-        self._easy_log(
-            HAL_LOG_DEBUG,
-            f"connect():{self._name}:Attempting socket connection to host {self._host}, "
-            f"port {self._port} with keepalive {self._keepalive}s.",
-        )
-        try:
-            self._sock.setsockopt(
-                socket.SOL_SOCKET, socket.SO_KEEPALIVE, self._keepalive
-            )
-            c = self._sock.connect((self._host, self._port))
+        async with self._connect_lock:
+            if self.is_connected():
+                return True
             self._easy_log(
                 HAL_LOG_DEBUG,
-                f"connect():{self._name}: Socket connect call returned {c}.",
+                f"connect():{self._name}:Attempting connection to host {self._host}, "
+                f"port {self._port} with keepalive {self._keepalive}s.",
             )
-            if c == -1:
+            try:
+                self._reader, self._writer = await asyncio.open_connection(
+                    self._host, self._port
+                )
+            except OSError as err:
                 self._easy_log(
                     HAL_LOG_ERROR,
-                    f"connect():{self._name}: Cannot connect to host "
-                    f"{self._host}, port {self._port}."
-                    f" Errno {errno}",
+                    f"connect():{self._name}: Error connecting to "
+                    f"{self._host}:{self._port}: {err}",
                 )
                 return False
 
-            self._flush_input_buffer()
-            self._set_echo("0")  # Turn off echo to be safe
-            self._get_version()
+            try:
+                writer = self._writer
+                if writer is None:
+                    raise ConnectionError("Connection was not established")
+                sock = writer.get_extra_info("socket")
+                if sock is not None:
+                    sock.setsockopt(
+                        socket.SOL_SOCKET,
+                        socket.SO_KEEPALIVE,
+                        int(bool(self._keepalive)),
+                    )
+                async with self._lock:
+                    await self._flush_input_buffer()
+                    await self._sock_send(ECHO_OFF + HAL_EOL)
+                    await self._read_input_buffer()
+                    await self._sock_send(GET_VERSION + HAL_EOL)
+                    self._update_version(await self._read_input_buffer())
+            except BaseException:
+                await self._close_connection()
+                raise
             return True
-        except OSError as msg:
-            self._easy_log(
-                HAL_LOG_DEBUG,
-                f"connect():{self._name}: Socket connect call threw exception. "
-                f"{msg}",
-            )
-            if self.is_connected():
-                self._easy_log(
-                    HAL_LOG_WARNING, f"connect():{self._name}: Already connected."
-                )
-                return True
 
-            self._easy_log(
-                HAL_LOG_ERROR,
-                f"connect():{self._name}: Error connecting to host "
-                f"{self._host}, port {self._port}",
-            )
-            return False
+    async def _close_connection(self):
+        writer = self._writer
+        self._reader = None
+        self._writer = None
+        if writer is not None:
+            writer.close()
+            await writer.wait_closed()
 
-    def disconnect(self):
+    async def disconnect(self):
         """Disconnect from a HAL CA1006 multi-zone amplifier"""
-        if not self.is_connected():
-            return HAL_ERR_NO_CONN
+        async with self._connect_lock:
+            async with self._lock:
+                if self._writer is None:
+                    return HAL_ERR_NO_CONN
 
-        self._easy_log(HAL_LOG_DEBUG, "disconnect(): Disconnecting.")
-        return self._sock.close()
+                self._easy_log(HAL_LOG_DEBUG, "disconnect(): Disconnecting.")
+                await self._close_connection()
+                return None
 
     def is_connected(self):
-        """Check we are connected"""
+        """Check whether the async stream is connected."""
+        return self._writer is not None and not self._writer.is_closing()
 
-        try:  # Will throw an exception if sock is not connected hence the try catch.
-            return self._sock.getpeername() != ""
-        except OSError:
-            return False
-        return False
-
-    def socket(self):
-        """Return the socket for this client."""
-        return self._sock
-
-    def ping(self):
+    async def ping(self):
         """Ping the amp.
-        
+
         Does nothing. Not yet implemented
         """
 
-    def loop_misc(self):
-        """Handles general ongoing housekeeping duties for the HAL connections.
-
-        At this stage, the only housekeeping task is to ping() the nodes of the
-        socket on a regular basis
-        """
-        if time.time() - self._last_tx_t > PING_PERIOD:
-            self._easy_log(HAL_LOG_DEBUG, f"loop_misc():{self._name}: Time for a ping!")
-            self.ping()
+    async def loop_misc(self):
+        """Run periodic connection housekeeping."""
+        if time.monotonic() - self._last_tx_t > PING_PERIOD:
+            self._easy_log(
+                HAL_LOG_DEBUG, f"loop_misc():{self._name}: Time for a ping!"
+            )
+            await self.ping()
 
     def get_select_interval(self):
-        """Return the select interval used to wait for all data to be returned by the HAL."""
+        """Return the quiet interval used to delimit HAL responses."""
         return self._select_interval
 
     def set_select_interval(self, interval):
-        """Change the wait time used in select calls when reading data from the HAL."""
+        """Set the quiet interval used to delimit HAL responses."""
         self._easy_log(
             HAL_LOG_DEBUG,
             f"set_select_interval():Changing _select_interval from "
@@ -545,12 +456,12 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
         else:
             self._select_interval = new_interval
 
-    def turn_off(self):
+    async def turn_off(self):
         """Turn off all zones."""
         self._easy_log(HAL_LOG_DEBUG, "turn_off() called.")
         send_msg = SET_SYSTEM_PWR_SAVE
         send_msg += HAL_EOL
-        rcv_msg = self._txrx(send_msg)
+        rcv_msg = await self._txrx(send_msg)
         i = self._find_signature(rcv_msg, HAL_SUCCESS_MSG[SET_SYSTEM_PWR_SAVE])
         if i != -1:
             self._easy_log(HAL_LOG_DEBUG, "turn_off() Success.")
@@ -558,7 +469,7 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
         self._easy_log(HAL_LOG_ERROR, "turn_off() Failure.")
         return False
 
-    def intercom_enable(self):
+    async def intercom_enable(self):
         """Enable Intercom Interrupt.
 
         Prepares the HAL to play an intercom message. If a source is currently active, 
@@ -568,7 +479,7 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
         self._easy_log(HAL_LOG_DEBUG, "intercom_enable() called.")
         send_msg = INTERCOM_ENABLE
         send_msg += HAL_EOL
-        rcv_msg = self._txrx(send_msg)
+        rcv_msg = await self._txrx(send_msg)
         i = self._find_signature(rcv_msg, HAL_SUCCESS_MSG[INTERCOM_ENABLE])
         if i != -1:
             self._intercom_enabled = True
@@ -577,7 +488,7 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
         self._easy_log(HAL_LOG_ERROR, "intercom_enable() Failure for %s.", self._name)
         return False
 
-    def intercom_disable(self):
+    async def intercom_disable(self):
         """Disable Intercom Interrupt.
 
         Returns all outputs HAL to state they were in before the intercom
@@ -586,7 +497,7 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
         self._easy_log(HAL_LOG_DEBUG, "intercom_disable() called.")
         send_msg = INTERCOM_DISABLE
         send_msg += HAL_EOL
-        rcv_msg = self._txrx(send_msg)
+        rcv_msg = await self._txrx(send_msg)
         i = self._find_signature(rcv_msg, HAL_SUCCESS_MSG[INTERCOM_DISABLE])
         if i != -1:
             self._intercom_enabled = False
@@ -595,7 +506,7 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
         self._easy_log(HAL_LOG_ERROR, "intercom_disable() Failure.")
         return False
 
-    def set_node_status(self, zone, power, source, volume, mute):  # pylint: disable=too-many-arguments, too-many-positional-arguments
+    async def set_node_status(self, zone, power, source, volume, mute):  # pylint: disable=too-many-arguments, too-many-positional-arguments
         """Generic node status change"""
 
         if self._intercom_enabled is True:
@@ -627,7 +538,7 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
         send_msg += mute.encode()
         send_msg += HAL_EOL
 
-        rcv_msg = self._txrx(send_msg)
+        rcv_msg = await self._txrx(send_msg)
 
         self._easy_log(
             HAL_LOG_DEBUG, f"set_node_status():{self._name}: Bytes read: {rcv_msg}"
@@ -658,7 +569,7 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
         )
         return False
 
-    def set_power(self, zone, power):
+    async def set_power(self, zone, power):
         """Switch power on/off to a zone
         :param zone: The zone to be controlled [1-6]
         :param power: 0 = off, 1 = on
@@ -674,7 +585,7 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
         send_msg += power.encode()
         send_msg += HAL_EOL
 
-        rcv_msg = self._txrx(send_msg)
+        rcv_msg = await self._txrx(send_msg)
 
         self._easy_log(
             HAL_LOG_DEBUG, f"set_power():{self._name}: Bytes read: {rcv_msg}"
@@ -686,7 +597,7 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
         self._easy_log(HAL_LOG_ERROR, f"set_power():{self._name}: Failure :-(.")
         return False
 
-    def set_volume(self, zone, volume):
+    async def set_volume(self, zone, volume):
         """Set volume for zone to specific value.
         Scale the volume to translate to a range (0..HAL_MAX_VOL) as expected by HAL
         (Even though the keypads show 0..100).
@@ -703,7 +614,7 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
         send_msg += volume.encode()
         send_msg += HAL_EOL
 
-        rcv_msg = self._txrx(send_msg)
+        rcv_msg = await self._txrx(send_msg)
 
         self._easy_log(
             HAL_LOG_DEBUG, f"set_volume():{self._name}: Bytes read: {rcv_msg}"
@@ -715,7 +626,7 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
         self._easy_log(HAL_LOG_ERROR, f"set_volume():{self._name}: Failure :-(.")
         return False
 
-    def set_source(self, zone, source):
+    async def set_source(self, zone, source):
         """Set source for a zone"""
 
         # Source must be a two char field
@@ -730,7 +641,7 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
         send_msg += source.encode()
         send_msg += HAL_EOL
 
-        rcv_msg = self._txrx(send_msg)
+        rcv_msg = await self._txrx(send_msg)
 
         self._easy_log(
             HAL_LOG_DEBUG, f"set_source():{self._name}: Bytes read: {rcv_msg}"
@@ -742,7 +653,7 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
         self._easy_log(HAL_LOG_ERROR, f"set_source():{self._name}: Failure :-(.")
         return False
 
-    def all_on_off(self, power):
+    async def all_on_off(self, power):
         """Turn all zones on or off
 
         Note that the all on function is not supported by the HAL CA1006, 
@@ -760,7 +671,7 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
         send_msg = SET_SYSTEM_PWR_SAVE
         send_msg += HAL_EOL
 
-        rcv_msg = self._txrx(send_msg)
+        rcv_msg = await self._txrx(send_msg)
 
         self._easy_log(
             HAL_LOG_DEBUG, f"all_on_off():{self._name}: Bytes read: {rcv_msg}"
@@ -773,7 +684,7 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
         self._easy_log(HAL_LOG_ERROR, f"all_on_off():{self._name}: Failure :-(.")
         return False
 
-    def set_mute(self, zone, mute):
+    async def set_mute(self, zone, mute):
         """Switch mute on/off to a zone
         :param zone: The zone to be controlled [1-6]
         :param mute: 0 = off, 1 = on
@@ -790,7 +701,7 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
         send_msg += mute_str.encode()
         send_msg += HAL_EOL
 
-        rcv_msg = self._txrx(send_msg)
+        rcv_msg = await self._txrx(send_msg)
 
         self._easy_log(HAL_LOG_DEBUG, f"set_mute():{self._name}: Bytes read: {rcv_msg}")
         if self._find_signature(rcv_msg, HAL_SUCCESS_MSG[SET_NODE_MUTE]) != -1:
@@ -800,18 +711,21 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
         self._easy_log(HAL_LOG_ERROR, f"set_mute():{self._name}: Failure :-(.")
         return False
 
-    def _get_version(self):
+    async def _get_version(self):
         """Get HAL CA1006 firmware version"""
 
         self._easy_log(HAL_LOG_DEBUG, f"_get_version():{self._name}.")
         send_msg = GET_VERSION
         send_msg += HAL_EOL
 
-        rcv_msg = self._txrx(send_msg)
+        rcv_msg = await self._txrx(send_msg)
 
         self._easy_log(
             HAL_LOG_DEBUG, f"_get_version():{self._name}: Bytes read: {rcv_msg}"
         )
+        self._update_version(rcv_msg)
+
+    def _update_version(self, rcv_msg):
         index = self._find_signature(rcv_msg, HAL_SUCCESS_MSG[GET_VERSION])
         if index != -1:
             self._easy_log(
@@ -819,11 +733,8 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
             )
             index += len(HAL_SUCCESS_MSG[GET_VERSION])
             data = rcv_msg[index:].split(b"\n\r")
-            if len(data) >= 1:
-                ver_dt = data[0].split()
-                self._version = ver_dt[0].decode()
-            else:
-                self._version = HAL_UNKNOWN
+            ver_dt = data[0].split()
+            self._version = ver_dt[0].decode() if ver_dt else HAL_UNKNOWN
         else:
             self._version = HAL_UNKNOWN
 
@@ -832,7 +743,7 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
 
         return self._version
 
-    def _get_am6_status(self):
+    async def _get_am6_status(self):
         """Get status for entire device
 
         Useful for resetting a blocked zone.
@@ -842,13 +753,13 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
         send_msg = GET_AM6_STATUS
         send_msg += HAL_EOL
 
-        rcv_msg = self._txrx(send_msg)
+        rcv_msg = await self._txrx(send_msg)
 
         self._easy_log(
             HAL_LOG_DEBUG, f"_get_node_status():{self._name}: Bytes read: {rcv_msg}"
         )
 
-    def _get_node_status(self, zone):
+    async def _get_node_status(self, zone):
         """Get node status for the zone"""
 
         if self._intercom_enabled is True:
@@ -862,7 +773,7 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
         send_msg += zone.encode()
         send_msg += HAL_EOL
 
-        rcv_msg = self._txrx(send_msg)
+        rcv_msg = await self._txrx(send_msg)
 
         self._easy_log(
             HAL_LOG_DEBUG, f"_get_node_status():{self._name}: Bytes read: {rcv_msg}"
@@ -886,7 +797,7 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
                 f"_get_node_status():{self._name}: Failure :-(. Will attempt recovery.",
             )
             status = HAL_UNKNOWN
-            self._get_am6_status()  # This can sometimes reset a blocked zone
+            await self._get_am6_status()  # This can sometimes reset a blocked zone
 
         self._node_status[int(zone)] = status
         return status
@@ -897,7 +808,7 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
         self._easy_log(HAL_LOG_DEBUG, f"get_node_status():{self._name}: zone {zone}.")
         return self._node_status[int(zone)]
 
-    def get_zone_info(self, zone):
+    async def get_zone_info(self, zone):
         """Get all relevant info for the zone"""
 
         self._easy_log(HAL_LOG_DEBUG, f"get_zone_info():{self._name}: zone {zone}.")
@@ -905,7 +816,7 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
         send_msg += zone.encode()
         send_msg += HAL_EOL
 
-        rcv_msg = self._txrx(send_msg)
+        rcv_msg = await self._txrx(send_msg)
 
         self._easy_log(
             HAL_LOG_DEBUG, f"get_zone_info():{self._name}: Bytes read: {rcv_msg}"
@@ -999,8 +910,12 @@ class HALProtocol:  # pylint: disable=too-many-instance-attributes, too-many-pub
         return self._mute[int(zone)]
 
 
-# Testing stub
-if __name__ == "__main__":
+async def _async_input(prompt):
+    return await asyncio.to_thread(input, prompt)
+
+
+async def main():  # pylint: disable=too-many-branches, too-many-statements
+    """Run the interactive command-line test client."""
     # Parse arguments
     parser = argparse.ArgumentParser(
         description="Expose HAL CA1006 multi-zone amplifier"
@@ -1051,130 +966,114 @@ if __name__ == "__main__":
     hal = HALProtocol(main_args.hal_host, main_args.hal_port)
     main_logger.info("Enabling logger")
     hal.enable_logger(main_logger)
-    s = hal.socket()
-    main_logger.info("HAL socket fd is %d.", s.fileno())
-
-    while True:
-        print(
-            "Test commands:\n"
-            "0: Exit\t"
-            "1: Connect\t"
-            "2: Is connected?\n"
-            "3: Set Power\t"
-            "4: Set Volume\t"
-            "5: Set Source\t"
-            "6: All on/off\n"
-            "7: Toggle Mute\t"
-            "8: Get Zone Info\t"
-            "9: Get Power\n"
-            "10: Get Source\t"
-            "11: Get Volume\t"
-            "12: Get Mute\n"
-            "13: Set Echo\t"
-            "14: Get Version\t"
-            "15: Set Node Status\n"
-            "16: Get Node Status\t"
-            "17: Set Select Interval\t"
-            "18: Get Select Interval\n"
-            "20: Show all\t"
-            "21: Get all\n"
-        )
-        cmd = input("Enter command you would like to test: ")
-        if cmd == "1":
-            main_logger.info("OK. Connecting..")
-            hal.connect()
-        elif cmd == "2":
-            main_logger.info("OK. Checking if connected")
-            if hal.is_connected():
-                print(f"Yes, we are connected via socket {s}.\n")
-            else:
-                print("No, we are not connected.\n")
-        elif cmd == "3":
-            main_logger.info("Set Power Test")
-            main_zone = input("Enter zone [1-6]: ")
-            main_power = input("Enter Power mode 0=Off, 1=On: ")
-            hal.set_power(main_zone, main_power)
-        elif cmd == "4":
-            main_logger.info("Set Volume Test")
-            main_zone = input("Enter zone [1-6]: ")
-            main_volume = input("Enter Volume [0-100]: ")
-            hal.set_volume(main_zone, main_volume)
-        elif cmd == "5":
-            main_logger.info("Set Source Test")
-            main_zone = input("Enter zone [1-6]: ")
-            main_source = input("Enter Source [1-8]: ")
-            hal.set_source(main_zone, main_source)
-        elif cmd == "6":
-            main_logger.info("All on/off test")
-            main_power = input("Enter Power mode 0=Off, 1=On: ")
-            hal.all_on_off(main_power)
-        elif cmd == "7":
-            main_logger.info("Mute test")
-            main_zone = input("Enter zone [1-6]: ")
-            main_mute = input("Enter Mute 0=Off, 1=On: ")
-            hal.set_mute(main_zone, main_mute)
-        elif cmd == "8":
-            main_logger.info("Get Zone Info Test")
-            main_zone = input("Enter zone [1-6]: ")
-            hal.get_zone_info(main_zone)
-        elif cmd == "9":
-            main_logger.info("Get Power Test")
-            main_zone = input("Enter zone [1-6]: ")
-            print(f"Zone {main_zone} power is {hal.get_power(main_zone)}.")
-        elif cmd == "10":
-            main_logger.info("Get Source Test")
-            main_zone = input("Enter zone [1-6]: ")
-            print(f"Zone {main_zone} source is {hal.get_source(main_zone)}.")
-        elif cmd == "11":
-            main_logger.info("Get Volume Test")
-            main_zone = input("Enter zone [1-6]: ")
-            print(f"Zone {main_zone} volume is {hal.get_volume(main_zone)}.")
-        elif cmd == "12":
-            main_logger.info("Get Mute Test")
-            main_zone = input("Enter zone [1-6]: ")
-            print(f"Zone {main_zone} mute is {hal.get_mute(main_zone)}.")
-        elif cmd == "13":
-            main_logger.info("Set Echo")
-            main_echo = input("Enter echo [0,1]: ")
-            hal._set_echo(main_echo)  # pylint: disable=protected-access
-        elif cmd == "14":
-            main_logger.info("Get Version")
-            main_version = hal.get_version()
-            print(f"{main_version}")
-        elif cmd == "15":
-            main_logger.info("Set Node Status Test")
-            main_zone = input("Enter zone [1-6]: ")
-            main_power = input("Enter Power mode 0=Off, 1=On: ")
-            main_source = input("Enter Source [1-8]: ")
-            main_volume = input("Enter Volume [0-100]: ")
-            main_mute = input("Enter Mute 0=Off, 1=On: ")
-            hal.set_node_status(
-                main_zone, main_power, main_source, main_volume, main_mute
+    try:
+        while True:
+            print(
+                "Test commands:\n"
+                "0: Exit\t"
+                "1: Connect\t"
+                "2: Is connected?\n"
+                "3: Set Power\t"
+                "4: Set Volume\t"
+                "5: Set Source\t"
+                "6: All on/off\n"
+                "7: Toggle Mute\t"
+                "8: Get Zone Info\t"
+                "9: Get Power\n"
+                "10: Get Source\t"
+                "11: Get Volume\t"
+                "12: Get Mute\n"
+                "13: Set Echo\t"
+                "14: Get Version\t"
+                "15: Set Node Status\n"
+                "16: Get Node Status\t"
+                "17: Set Select Interval\t"
+                "18: Get Select Interval\n"
+                "20: Show all\t"
+                "21: Get all\n"
             )
-        elif cmd == "16":
-            main_logger.info("Get Node Status Test")
-            main_zone = input("Enter zone [1-6]: ")
-            print(f"Zone {main_zone} status is {hal.get_node_status(main_zone)}")
-        elif cmd == "17":
-            main_logger.info("Set Select Interval")
-            main_interval = input(f"Enter new interval > {HAL_SELECT_MIN_INTERVAL}:")
-            hal.set_select_interval(main_interval)
-        elif cmd == "18":
-            main_logger.info("Get Select Interval")
-            print(f"Select interval is {hal.get_select_interval()}s.")
-        elif cmd == "20":
-            main_logger.info("Show all")
-            for izone in range(1, HAL_ZONES + 1):
-                print(
-                    f"Zone {izone} power is {hal._power[izone]}, "  # pylint: disable=protected-access
-                    f"source is {hal._source[izone]}, "
-                    f"volume is {hal._volume[izone]}, "  # pylint: disable=protected-access
-                    f"mute is {hal._mute[izone]}."  # pylint: disable=protected-access
-                )  # pylint: disable=protected-access
-        elif cmd == "21":
-            main_logger.info("Get all")
-            hal._get_all_info()  # pylint: disable=protected-access
-        else:
-            break
+            cmd = await _async_input("Enter command you would like to test: ")
+            if cmd == "1":
+                main_logger.info("OK. Connecting..")
+                await hal.connect()
+            elif cmd == "2":
+                main_logger.info("OK. Checking if connected")
+                if hal.is_connected():
+                    print("Yes, we are connected.\n")
+                else:
+                    print("No, we are not connected.\n")
+            elif cmd == "3":
+                main_zone = await _async_input("Enter zone [1-6]: ")
+                main_power = await _async_input("Enter Power mode 0=Off, 1=On: ")
+                await hal.set_power(main_zone, main_power)
+            elif cmd == "4":
+                main_zone = await _async_input("Enter zone [1-6]: ")
+                main_volume = await _async_input("Enter Volume [0-100]: ")
+                await hal.set_volume(main_zone, main_volume)
+            elif cmd == "5":
+                main_zone = await _async_input("Enter zone [1-6]: ")
+                main_source = await _async_input("Enter Source [1-8]: ")
+                await hal.set_source(main_zone, main_source)
+            elif cmd == "6":
+                main_power = await _async_input("Enter Power mode 0=Off, 1=On: ")
+                await hal.all_on_off(main_power)
+            elif cmd == "7":
+                main_zone = await _async_input("Enter zone [1-6]: ")
+                main_mute = await _async_input("Enter Mute 0=Off, 1=On: ")
+                await hal.set_mute(main_zone, main_mute)
+            elif cmd == "8":
+                main_zone = await _async_input("Enter zone [1-6]: ")
+                await hal.get_zone_info(main_zone)
+            elif cmd == "9":
+                main_zone = await _async_input("Enter zone [1-6]: ")
+                print(f"Zone {main_zone} power is {hal.get_power(main_zone)}.")
+            elif cmd == "10":
+                main_zone = await _async_input("Enter zone [1-6]: ")
+                print(f"Zone {main_zone} source is {hal.get_source(main_zone)}.")
+            elif cmd == "11":
+                main_zone = await _async_input("Enter zone [1-6]: ")
+                print(f"Zone {main_zone} volume is {hal.get_volume(main_zone)}.")
+            elif cmd == "12":
+                main_zone = await _async_input("Enter zone [1-6]: ")
+                print(f"Zone {main_zone} mute is {hal.get_mute(main_zone)}.")
+            elif cmd == "13":
+                await hal._set_echo(await _async_input("Enter echo [0,1]: "))  # pylint: disable=protected-access
+            elif cmd == "14":
+                print(hal.get_version())
+            elif cmd == "15":
+                main_zone = await _async_input("Enter zone [1-6]: ")
+                main_power = await _async_input("Enter Power mode 0=Off, 1=On: ")
+                main_source = await _async_input("Enter Source [1-8]: ")
+                main_volume = await _async_input("Enter Volume [0-100]: ")
+                main_mute = await _async_input("Enter Mute 0=Off, 1=On: ")
+                await hal.set_node_status(
+                    main_zone, main_power, main_source, main_volume, main_mute
+                )
+            elif cmd == "16":
+                main_zone = await _async_input("Enter zone [1-6]: ")
+                print(f"Zone {main_zone} status is {hal.get_node_status(main_zone)}")
+            elif cmd == "17":
+                main_interval = await _async_input(
+                    f"Enter new interval > {HAL_SELECT_MIN_INTERVAL}:"
+                )
+                hal.set_select_interval(main_interval)
+            elif cmd == "18":
+                print(f"Select interval is {hal.get_select_interval()}s.")
+            elif cmd == "20":
+                for izone in range(1, HAL_ZONES + 1):
+                    print(
+                        f"Zone {izone} power is {hal._power[izone]}, "  # pylint: disable=protected-access
+                        f"source is {hal._source[izone]}, "
+                        f"volume is {hal._volume[izone]}, "  # pylint: disable=protected-access
+                        f"mute is {hal._mute[izone]}."  # pylint: disable=protected-access
+                    )
+            elif cmd == "21":
+                await hal._get_all_info()  # pylint: disable=protected-access
+            else:
+                break
+    finally:
+        await hal.disconnect()
 
-    hal.disconnect()
+
+if __name__ == "__main__":
+    asyncio.run(main())
